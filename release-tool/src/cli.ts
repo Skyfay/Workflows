@@ -34,6 +34,7 @@ import {
   advisoryReminder,
   ADVISORY_REMINDER_MARKER,
   GUIDE_MARKER,
+  pullsOfRun,
   guideComment,
   guideProblems,
   issuesOf,
@@ -747,9 +748,21 @@ function labels(): void {
  */
 function prGuide(dryRun: boolean): void {
   const repo = repository()
+  const payload = event<{ pull_request?: { number: number }; workflow_run?: { head_sha: string; head_repository: { full_name: string } | null; conclusion: string } }>()
+  if (payload.pull_request) return guideOn(repo, payload.pull_request.number, dryRun)
+  const runOf = payload.workflow_run
+  if (!runOf) fail("pr-guide runs on pull_request_target or on workflow_run of the guide's trigger.")
+  if (!runOf.head_repository) return summary("The run has no head repository, no guide.")
+  // Nothing of the run is trusted: the pull request is found again through the API by its head.
+  const open = gh<{ number: number; head: { sha: string; repo: { full_name: string } | null } }[][]>(["--paginate", "--slurp", `repos/${repo}/pulls?state=open&per_page=100`]).flat()
+  const numbers = pullsOfRun(open, runOf.head_sha, runOf.head_repository.full_name)
+  if (!numbers.length) return summary(`No open pull request has the head ${runOf.head_repository.full_name}@${runOf.head_sha.slice(0, 7)}, no guide.`)
+  for (const n of numbers) guideOn(repo, n, dryRun)
+}
+
+function guideOn(repo: string, number: number, dryRun: boolean): void {
   const owner = repo.split("/")[0]
-  const { pull_request: payload } = event<{ pull_request: { number: number } }>()
-  const pr = gh<ApiPull & { author_association: string; state: string }>([`repos/${repo}/pulls/${payload.number}`])
+  const pr = gh<ApiPull & { author_association: string; state: string }>([`repos/${repo}/pulls/${number}`])
   const author = authorOf(pr.user)
   if (!needsGuide(author, pr.author_association, owner, config)) return summary(`#${pr.number} is by ${author} (${pr.author_association.toLowerCase()}), no guide.`)
   if (pr.state !== "open") return summary(`#${pr.number} is ${pr.state}, no guide.`)

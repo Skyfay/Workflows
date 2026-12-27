@@ -11,6 +11,7 @@ import {
   quietMentions,
   advisoryReminder,
   guideComment,
+  pullsOfRun,
   guideProblems,
   issuesOf,
   issuesToUnlabel,
@@ -240,5 +241,15 @@ describe("guide for contributors", () => {
     const body = guideComment("ben", "Skyfay", { title: "Start the text with a capital letter.", label: false }, false, { ...config, scopes: [] }, scopes)!
     expect(body).toContain("so please write it as what changed, starting with a capital letter. The check says")
     expect(body).not.toContain("All scopes")
+  })
+})
+
+describe("pull requests of a workflow run", () => {
+  const pull = (number: number, sha: string, repo: string | null) => ({ number, head: { sha, repo: repo ? { full_name: repo } : null } })
+  it("finds the open pull requests by head commit and repository, forks included", () => {
+    const open = [pull(1, "aaa", "Skyfay/SkyLearn"), pull(2, "bbb", "ben/SkyLearn"), pull(3, "bbb", "anna/SkyLearn"), pull(4, "bbb", null)]
+    expect(pullsOfRun(open, "bbb", "Ben/SkyLearn")).toEqual([2])
+    expect(pullsOfRun(open, "aaa", "Skyfay/SkyLearn")).toEqual([1])
+    expect(pullsOfRun(open, "ccc", "Skyfay/SkyLearn")).toEqual([])
   })
 })
