@@ -189,6 +189,14 @@ export function issuesToUnlabel(released: number[], stillWaiting: number[]): num
 
 export const GUIDE_MARKER = "<!-- skybot:pr-guide -->"
 
+/**
+ * The open pull requests a `workflow_run` of the guide's trigger belongs to: those whose head is the
+ * commit and the repository of the run. The run's own list of pull requests is empty for forks.
+ */
+export function pullsOfRun(pulls: { number: number; head: { sha: string; repo: { full_name: string } | null } }[], sha: string, headRepo: string): number[] {
+  return pulls.filter((p) => p.head.sha === sha && p.head.repo?.full_name.toLowerCase() === headRepo.toLowerCase()).map((p) => p.number)
+}
+
 /** Association of an author GitHub gives with the repository's own people. */
 const OWN_ASSOCIATIONS = ["OWNER", "MEMBER", "COLLABORATOR"]
 

@@ -4,25 +4,47 @@
 # the owner adds. The comment is updated in place and says that all is set once nothing is missing.
 # A pull request that is right from the start gets no comment. See README.md.
 #
-# Pull requests from forks get no secrets with `pull_request`, so the caller runs on
-# `pull_request_target`. That event runs with the secrets of the repository, so this workflow never
-# checks out or runs the code of the pull request: it reads the pull request through the API and
-# the configuration from the default branch. GitHub runs `pull_request_target` workflows from the
-# default branch, so a caller works once it is on main.
+# Pull requests from forks get no secrets on `pull_request`, and GitHub blocks `pull_request_target`
+# in public repositories by default. So the caller runs in two workflows: a trigger on
+# `pull_request` with one empty job and no permissions (skipped for the owner, collaborators and
+# bots), and this one on `workflow_run` of the trigger, with the secrets of the repository. This
+# workflow never checks out or runs the code of the pull request: it finds the open pull request by
+# the head of the run through the API, reads it there and takes the configuration from the default
+# branch. GitHub runs `workflow_run` workflows from the default branch, so a caller works once it is
+# on main. A caller on `pull_request_target` still works where an Actions policy allows that event.
 #
+#   # .github/workflows/pr-guide-trigger.yml
+#   name: Contributor guide trigger
 #   on:
-#     pull_request_target:
+#     pull_request:
 #       types: [opened, reopened, edited, labeled, unlabeled]
+#   permissions: {}
+#   jobs:
+#     trigger:
+#       name: Contributor guide trigger
+#       if: github.event.pull_request.user.type != 'Bot' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+#       runs-on: ubuntu-latest
+#       steps:
+#         - run: echo "The workflow Contributor guide writes the comment."
+#
+#   # .github/workflows/pr-guide.yml
+#   name: Contributor guide
+#   on:
+#     workflow_run:
+#       workflows: [Contributor guide trigger]
+#       types: [completed]
 #   permissions:
 #     contents: read
 #   jobs:
 #     guide:
 #       name: Contributor guide
+#       if: github.event.workflow_run.conclusion == 'success'
 #       uses: Skyfay/Workflows/.github/workflows/pr-guide.yml@v1
 #       with:
 #         client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
 #       secrets:
 #         app-private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+
 name: Contributor guide
 
 on:
@@ -52,11 +74,12 @@ jobs:
   guide:
     name: Comment for contributors
     # The tool checks the author again, this only saves runs for the owner, collaborators and bots.
-    if: github.event.pull_request.user.type != 'Bot' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    # On workflow_run the trigger skipped those already, a skipped trigger concludes as skipped.
+    if: ${{ github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' || github.event_name == 'pull_request_target' && github.event.pull_request.user.type != 'Bot' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association) }}
     runs-on: ubuntu-latest
     # The newest event wins: every run reads the pull request again.
     concurrency:
-      group: pr-guide-${{ github.repository }}-${{ github.event.pull_request.number }}
+      group: pr-guide-${{ github.repository }}-${{ github.event.pull_request.number || github.event.workflow_run.head_sha }}
       cancel-in-progress: true
     steps:
       # The base branch, never the head of the pull request.

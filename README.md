@@ -137,7 +137,7 @@ Rules the bot keeps:
 - **Title:** when the title check fails, how to write it (`scope: What changed`, the `titleExample` of the repository, a link to the "Pull request titles" section of `CONTRIBUTING.md`, or to `.github/release.json` without one) and what the check says. A title with an internal scope (`ci: …`) passes, the owner decides about the label.
 - **Label:** contributors cannot set labels, so it says that the owner adds the `changelog: …` label.
 
-Once nothing is missing, the comment says "Title and label are all set". A pull request that is right from the start gets no comment. Pull requests from forks get no secrets on `pull_request`, so the caller runs on `pull_request_target`, which runs from the default branch with the repository's secrets. The workflow never checks out or runs the code of the pull request: it reads the pull request through the API and the configuration from the default branch. A new caller works once it is on `main`. The app's token is limited to pull requests.
+Once nothing is missing, the comment says "Title and label are all set". A pull request that is right from the start gets no comment. Pull requests from forks get no secrets on `pull_request`, and GitHub blocks `pull_request_target` in public repositories by default (every run fails at startup and mails the owner). So the caller has two workflows: *Contributor guide trigger* on `pull_request`, one empty job without permissions that is skipped for the owner, collaborators and bots, and *Contributor guide* on `workflow_run` of the trigger, which runs from the default branch with the repository's secrets. The workflow never checks out or runs the code of the pull request: it finds the open pull request by the head of the run through the API, reads it there and takes the configuration from the default branch. A new caller works once it is on `main`. The app's token is limited to pull requests.
 
 ### Workflows
 
@@ -187,16 +187,34 @@ jobs:
 ```
 
 ```yaml
+# .github/workflows/pr-guide-trigger.yml
+name: Contributor guide trigger
+on:
+  pull_request:
+    types: [opened, reopened, edited, labeled, unlabeled]
+permissions: {}
+jobs:
+  trigger:
+    name: Contributor guide trigger
+    if: github.event.pull_request.user.type != 'Bot' && !contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "The workflow Contributor guide writes the comment."
+```
+
+```yaml
 # .github/workflows/pr-guide.yml
 name: Contributor guide
 on:
-  pull_request_target:
-    types: [opened, reopened, edited, labeled, unlabeled]
+  workflow_run:
+    workflows: [Contributor guide trigger]
+    types: [completed]
 permissions:
   contents: read
 jobs:
   guide:
     name: Contributor guide
+    if: github.event.workflow_run.conclusion == 'success'
     uses: Skyfay/Workflows/.github/workflows/pr-guide.yml@v1
     with:
       client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
