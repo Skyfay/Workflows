@@ -170,6 +170,7 @@ describe("next-release label", () => {
       pr(14, "deps: Update vitest", ["dependencies"], { issues: [issue(9)], author: "renovate[bot]" }),
       pr(15, "stats: Show the streak", ["feature"]),
     ]
+    // Only issue numbers, never the numbers of the pull requests: those get no "Released in" comment.
     expect(issuesOf(prs, config)).toEqual([3, 5])
   })
 
