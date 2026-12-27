@@ -34,6 +34,23 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
 
+  # The publish job of release.yml decides whether the tag of a release exists by the exit code of
+  # `gh api`, its output is the error body on a 404. Checks that form against this repository.
+  tag-check:
+    name: Tag check
+    runs-on: ubuntu-latest
+    steps:
+      - name: An existing tag is found, a missing one is not
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if ! gh api "repos/$GH_REPO/git/ref/tags/v1" --silent 2>/dev/null; then echo "::error::The tag v1 was not found."; exit 1; fi
+          commit=$(gh api "repos/$GH_REPO/commits/refs/tags/v1" --jq .sha)
+          if ! [[ "$commit" =~ ^[0-9a-f]{40}$ ]]; then echo "::error::The commit of v1 is not a SHA: $commit"; exit 1; fi
+          if gh api "repos/$GH_REPO/git/ref/tags/v0.0.0-missing-$GITHUB_RUN_ID" --silent 2>/dev/null; then echo "::error::A missing tag was taken as existing."; exit 1; fi
+          echo "The tag check works: v1 is on $commit, a missing tag is missing."
+
   image:
     name: Image workflow
     uses: ./.github/workflows/image-pr-build.yml
@@ -48,7 +65,7 @@ jobs:
   # first (see README.md), since `v1` follows main.
   move-v1:
     name: Move v1
-    needs: [tool, image]
+    needs: [tool, image, tag-check]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
