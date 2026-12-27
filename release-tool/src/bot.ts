@@ -170,7 +170,9 @@ export function releasedComment(tag: string, url: string): string {
 
 /**
  * The issues a release brings: those of the `Issue:` lines of its pull requests, without the
- * release pull requests (preparation, dev → main) and the pull requests of bots.
+ * release pull requests (preparation, dev → main) and the pull requests of bots. They get the
+ * next-release label and, after the release, the "Released in" comment. The pull requests
+ * themselves get neither.
  */
 export function issuesOf(prs: Pick<PullRequest, "issues" | "author" | "headRef" | "baseRef">[], config: Config): number[] {
   const own = prs.filter((pr) => pr.headRef !== config.releasePrepareBranch && pr.headRef !== config.devBranch && pr.baseRef !== config.releaseBranch && !isBot(pr.author))

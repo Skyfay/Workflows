@@ -9,8 +9,8 @@
 #   4. pushes the README to Docker Hub,
 #   5. and only then publishes the GitHub release `vX.Y.Z` on an annotated tag of the built commit
 #      (message `vX.Y.Z`), with the description of the release pull request as the intro of its notes,
-#   6. and with the release bot (bot-client-id) comments "Released in vX.Y.Z" on its pull requests
-#      and the issues they close.
+#   6. and with the release bot (bot-client-id) comments "Released in vX.Y.Z" on the issues named
+#      in the `Issue:` lines of its pull requests (not on the pull requests).
 #
 # If a step fails nothing is published: fix the cause and re-run the failed jobs. With `dry-run`
 # it builds and tests the images, but pushes and publishes nothing, the notes, title and Docker
@@ -61,7 +61,7 @@ on:
         type: string
         default: v1
       bot-client-id:
-        description: The client ID of the release bot's GitHub App. With it, the bot comments on the pull requests and issues of the release. Empty (and no bot-app-id) for no comments.
+        description: The client ID of the release bot's GitHub App. With it, the bot comments on the issues of the release and reminds the owner of unpublished advisories. Empty (and no bot-app-id) for no comments.
         type: string
         default: ""
       bot-app-id:
@@ -380,10 +380,10 @@ jobs:
           gh release create "$TAG" "${flags[@]}" "${assets[@]}"
 
   # ── Comments ────────────────────────────────────────────────
-  # "Released in vX.Y.Z" on every pull request of the release and the issues it closes. Runs after
+  # "Released in vX.Y.Z" on the issues of the release (`Issue:` lines), not on its pull requests. Runs after
   # publishing, so a failure here never holds a release back, a re-run skips existing comments.
   comment:
-    name: Comment on pull requests and issues
+    name: Comment on issues
     needs: [prepare, publish]
     if: ${{ !failure() && !cancelled() && needs.prepare.outputs.release == 'true' && !inputs.dry-run && (inputs.bot-client-id != '' || inputs.bot-app-id != '') }}
     runs-on: ubuntu-latest

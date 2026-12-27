@@ -625,9 +625,11 @@ function previewOnReleasePull(repo: string, version: string, all: string[], pull
 }
 
 /**
- * After a release: comments "Released in vX.Y.Z" on every pull request merged since the tag before
- * it (not the release pull requests and not those of bots) and on the issues they close. A comment
- * that is there already is not written again, so a re-run is safe.
+ * After a release: comments "Released in vX.Y.Z" on the issues of the `Issue:` lines of the pull
+ * requests merged since the tag before it (not the release pull requests and not those of bots).
+ * The pull requests themselves get no comment: they are merged already, and a comment on each
+ * only fills the inbox of everyone watching the repository. A comment that is there already is not
+ * written again, so a re-run is safe.
  */
 function commentRelease(tag: string, dryRun: boolean): void {
   const repo = repository()
@@ -638,27 +640,23 @@ function commentRelease(tag: string, dryRun: boolean): void {
   const since = previousTag(all, tag.replace(/^v/, ""))
   const numbers = mergedPullRequests(run("git", ["log", "--merges", "--format=%s", since ? `${since}..${tag}` : tag]).split("\n"))
   const url = `https://github.com/${repo}/releases/tag/${tag}`
-  const targets = new Set<number>()
-  const issues = new Set<number>()
-  for (const n of numbers) {
-    const pr = gh<ApiPull>([`repos/${repo}/pulls/${n}`])
-    if (pr.head.ref === config.releasePrepareBranch || pr.head.ref === config.devBranch || pr.base.ref === config.releaseBranch) continue
-    if (isBot(authorOf(pr.user))) continue
-    targets.add(n)
-    for (const issue of linkedIssues(repo, n, pr.body)) {
-      targets.add(issue.number)
-      issues.add(issue.number)
-    }
-  }
+  const issues = issuesOf(
+    numbers.map((n) => {
+      const pr = gh<ApiPull>([`repos/${repo}/pulls/${n}`])
+      const release = pr.head.ref === config.releasePrepareBranch || pr.head.ref === config.devBranch || pr.base.ref === config.releaseBranch
+      return { author: authorOf(pr.user), headRef: pr.head.ref, baseRef: pr.base.ref, issues: release ? [] : linkedIssues(repo, n, pr.body) }
+    }),
+    config,
+  )
   const marker = `${RELEASED_MARKER} ${tag} -->`
   let written = 0
-  for (const n of targets) {
+  for (const n of issues) {
     if (hasComment(repo, n, marker)) continue
     if (!dryRun) comment(repo, n, releasedComment(tag, url))
     written++
   }
-  summary(`${dryRun ? "Would comment" : "Commented"} "Released in ${tag}" on ${written} of ${targets.size} pull requests and issues${since ? ` since ${since}` : ""}.`)
-  unmarkReleasedIssues(repo, tag, [...issues], dryRun)
+  summary(`${dryRun ? "Would comment" : "Commented"} "Released in ${tag}" on ${written} of ${issues.length} issues${since ? ` since ${since}` : ""}.`)
+  unmarkReleasedIssues(repo, tag, issues, dryRun)
 }
 
 /**
