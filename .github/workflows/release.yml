@@ -364,9 +364,10 @@ jobs:
           done
           # An annotated tag `vX.Y.Z` on the built commit, then the release on it. A tag
           # left by an earlier attempt of this run is reused when it points at the same commit.
-          existing=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq .object.sha 2>/dev/null || true)
-          if [ -n "$existing" ]; then
-            commit=$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)
+          # Whether the tag exists comes from the exit code: on a 404, gh api still prints the
+          # error body to stdout, so its output is never empty (the self-test checks this form).
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
             if [ "$commit" != "$GITHUB_SHA" ]; then echo "::error::The tag $TAG exists already on $commit, not on $GITHUB_SHA."; exit 1; fi
           else
             object=$(gh api -X POST "repos/$GH_REPO/git/tags" -f tag="$TAG" -f message="$(cat .release/tag-message.txt)" -f object="$GITHUB_SHA" -f type=commit --jq .sha)
