@@ -3,7 +3,7 @@
 The shared release flow of the Skyfay repositories: one way to label pull requests, write release notes, set versions and publish releases with their Docker images. Every repository calls the reusable workflows of this repository and keeps only a small configuration of its own.
 
 - [`release-tool/`](release-tool): release notes, versions and pull request checks (TypeScript, Node 24, no runtime dependencies).
-- [`.github/workflows/`](.github/workflows): the reusable workflows `pr-check.yml`, `pr-guide.yml` (the comment for contributors), `release-pr.yml` (the release bot), `release.yml` and `image-pr-build.yml`.
+- [`.github/workflows/`](.github/workflows): the reusable workflows `pr-check.yml`, `pr-guide.yml` (the comment for contributors), `release-pr.yml` (the release bot), `release.yml`, its two halves `release-build.yml` and `release-publish.yml`, and `image-pr-build.yml`.
 - [`AGENTS.md`](AGENTS.md): the rules for writing pull requests and handling releases, for agents and people. This README is the reference for setting it up.
 
 ## The flow
@@ -276,13 +276,55 @@ jobs:
 
 **`release.yml` inputs:** `images` (below, `[]` for none), `platforms` (JSON list, default amd64 and arm64, each on a native runner), `dockerhub-username` (empty: GHCR only), `dockerhub-namespace` (default the owner in lower case), `dockerhub-readme` (default `README.md`, empty for none, not for prereleases), `assets-artifact` (an artifact of the same run whose files are attached to the release), `environment` (a GitHub environment to wait for before anything is pushed), `dry-run` (build and smoke-test, push and publish nothing. The notes, title and Docker tags land in the run summary and the `release` artifact), `tag` (with `dry-run`: the notes of a published tag again, to compare), `bot-client-id` (the release bot's client ID or the deprecated `bot-app-id`, for its comments after the release and the credits of draft advisories), `tool-ref`. Secrets: `dockerhub-token`, `bot-private-key` (with `bot-client-id`), `advisory-token` (optional, see the advisory line above). Secrets are passed explicitly, never with `secrets: inherit`.
 
+**A repository that builds more than images** (an app, a command line tool) and wants nothing public before all of it is there calls the two halves of `release.yml` instead, with its own builds between them:
+
+```yaml
+jobs:
+  # validate and e2e as above
+  images:
+    name: Images
+    needs: [validate, e2e]
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: Skyfay/Workflows/.github/workflows/release-build.yml@v1
+    with:
+      images: '[{"name": "myapp", "health": "/api/health", "port": 3000}]'
+      dockerhub-username: ${{ vars.DOCKERHUB_USERNAME }}
+      dry-run: ${{ github.event_name == 'workflow_dispatch' && inputs.dry-run }}
+      tag: ${{ inputs.tag }}
+      bot-client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+    secrets:
+      bot-private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+  app:
+    # The repository's own build, at the same time. It uploads the artifact `release-assets`.
+  release:
+    name: Release
+    needs: [images, app]
+    if: ${{ !cancelled() && needs.images.result == 'success' && needs.app.result == 'success' }}
+    permissions:
+      contents: write
+      packages: write
+    uses: Skyfay/Workflows/.github/workflows/release-publish.yml@v1
+    with:
+      plan: ${{ needs.images.outputs.plan }}
+      dockerhub-username: ${{ vars.DOCKERHUB_USERNAME }}
+      assets-artifact: release-assets
+      bot-client-id: ${{ vars.RELEASE_BOT_CLIENT_ID }}
+    secrets:
+      dockerhub-token: ${{ secrets.DOCKERHUB_TOKEN }}
+      bot-private-key: ${{ secrets.RELEASE_BOT_PRIVATE_KEY }}
+```
+
+`release-build.yml` pushes nothing. The tested images stay files of the run for 7 days (`image-<name>-amd64`), and `release-publish.yml` pushes exactly those, so after a failure "Re-run failed jobs" repeats only what failed. Its inputs are the ones of `release.yml` that are about building, those of `release-publish.yml` the ones about publishing, and `plan` carries the rest from one to the other. Its other outputs are `release` (`true` when this run is a release, also a dry run) and `tag`. Check the results by name as above: a job that ran out of time counts as cancelled, not as failed.
+
 **`release-pr.yml` inputs:** `client-id` (the app's client ID, or the deprecated `app-id`), `dry-run` (check the app's installation and permissions, warn instead of failing, and print what the bot would do), `tool-ref`. Secret: `app-private-key`.
 
 **`pr-guide.yml` inputs:** `client-id` (the app's client ID), `dry-run` (print the comment instead of writing it), `tool-ref`. Secret: `app-private-key`.
 
 **An image** is an object with `name` (the repository on GHCR, `ghcr.io/<owner>/<name>`, and on Docker Hub), `context` (default `.`), `dockerfile`, `build-args` (lines `KEY=value`, `VERSION=<tag>` is always passed), `description` and `license` (OCI labels), and its smoke test: `health` (a path on `port`, default 3000, or a full URL, must answer within `timeout` seconds, default 60) with `env` (variables) and `random-env` (names set to random values), or `smoke` (a shell command that tests `$IMAGE_REF` itself). `readme` overrides `dockerhub-readme` for the image. An extra image that is a fixed tag of another repository, like a CI helper published as `myapp:ci`, sets `repository` (where it is pushed, default `name`), `tags` (fixed tags such as `["ci"]` in place of the release's version tags) and `"stable-only": true` (left out of prereleases), its README is not pushed. Example: `{"name": "myapp-ci", "context": "ci", "repository": "myapp", "tags": ["ci"], "stable-only": true}`.
 
-**Check names.** GitHub names a job of a reusable workflow `<caller job name> / <job name>`. With the caller job names above: `Changelog / Label and title`, `Image / Images`, `Image / Build (amd64)`, `Image / Build (arm64)` (with several images `Build (<name>, amd64)`), and in the release `Release / Prepare`, `Release / Build (amd64)`, `Release / Create Manifests`, `Release / Publish Release`. Use these names in branch rulesets.
+**Check names.** GitHub names a job of a reusable workflow `<caller job name> / <job name>`. With the caller job names above: `Changelog / Label and title`, `Image / Images`, `Image / Build (amd64)`, `Image / Build (arm64)` (with several images `Build (<name>, amd64)`), and in the release `Release / Prepare`, `Release / Build (amd64)`, `Release / Create Manifests`, `Release / Publish Release`. With the two halves the first two are `Images / Prepare` and `Images / Build (amd64)`. Use these names in branch rulesets.
 
 ### Local commands
 
