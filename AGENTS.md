@@ -106,7 +106,7 @@ Merging the preparation pull request makes the bot open `dev` → `main`.
 - **Description:** optional, for something special only. Text written there (Markdown, English) appears at the top of the release notes, below the alerts and above "What's Changed". Leave it empty unless the owner asks for an intro. The bot's hint is an HTML comment and is left out.
 - **Preview:** the bot writes the notes the release will get, with the alerts and the intro on top, in one comment of its own and updates that comment after every merge into `dev`. It never adds a second one. Do not edit it, it is overwritten.
 - **Merging it** publishes the release:
-  1. It runs the repository's checks again and builds and tests the images.
+  1. It runs the repository's checks again and builds and tests the images. A repository that also builds apps or command line tools does that at the same time, and nothing is published before all of it is built.
   2. It pushes the images and creates the annotated tag `vX.Y.Z`.
   3. It publishes the GitHub release `vX.Y.Z` and comments "Released in vX.Y.Z" on the issues of its `Issue:` lines, not on the pull requests.
   4. When an advisory of the release is not published yet, the bot mentions the owner once on the merged release pull request (id and link only). Publishing the advisory is always the owner's step, never publish one.

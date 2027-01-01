@@ -1,0 +1,229 @@
+# Reusable: the first half of release.yml, for a repository that builds more than images and wants
+# nothing public before everything is built. It computes the notes and the version, builds every image
+# on a native runner per platform and runs its smoke test. It pushes nothing: each image stays a file
+# of the run (artifact `image-<name>-<platform>`), and release-publish.yml, the second half, publishes
+# them. In between the caller waits for its own builds:
+#
+#   images:  uses: Skyfay/Workflows/.github/workflows/release-build.yml@v1
+#   app:     a job of the caller, next to `images`
+#   publish: needs: [images, app], uses: .../release-publish.yml@v1 with `plan: ${{ needs.images.outputs.plan }}`
+#
+# Like release.yml it does nothing unless the version file names a version without a tag yet, see
+# README.md. The jobs are the ones of release.yml: a change there belongs here too.
+name: Release build
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: JSON list of images (README.md), `[]` for a release without images.
+        type: string
+        default: "[]"
+      platforms:
+        description: JSON list of platforms, each built on its own native runner.
+        type: string
+        default: '["linux/amd64","linux/arm64"]'
+      dockerhub-username:
+        description: The Docker Hub user that pushes, empty publishes on GHCR only.
+        type: string
+        default: ""
+      dockerhub-namespace:
+        description: The Docker Hub namespace of the images, empty is the GitHub owner in lower case.
+        type: string
+        default: ""
+      dry-run:
+        description: Build and test, but push and publish nothing.
+        type: boolean
+        default: false
+      tag:
+        description: With dry-run, compute the notes of this published tag again (to compare them).
+        type: string
+        default: ""
+      tool-ref:
+        description: The ref of Skyfay/Workflows whose tool runs, keep it equal to the ref in `uses:`.
+        type: string
+        default: v1
+      bot-client-id:
+        description: The client ID of the release bot's GitHub App. With it, the bot comments on the issues of the release and reminds the owner of unpublished advisories. Empty (and no bot-app-id) for no comments.
+        type: string
+        default: ""
+      bot-app-id:
+        description: The app id of the release bot's GitHub App. Deprecated, for repositories without bot-client-id yet.
+        type: string
+        default: ""
+    secrets:
+      bot-private-key:
+        description: The private key of the release bot's GitHub App (with bot-client-id).
+        required: false
+      advisory-token:
+        description: A token that may read the repository's security advisories, so the credits of draft advisories are named (the workflow token cannot read drafts). Not needed with the release bot.
+        required: false
+    outputs:
+      release:
+        description: "`true` when this push is a release (also in a dry run)."
+        value: ${{ jobs.prepare.outputs.release }}
+      tag:
+        description: The tag of the release, like v1.2.0.
+        value: ${{ jobs.prepare.outputs.tag }}
+      plan:
+        description: What release-publish.yml publishes, as JSON. Hand it over unchanged.
+        value: ${{ jobs.prepare.outputs.plan }}
+
+permissions:
+  contents: read
+
+jobs:
+  # ── Is this a release, and what does it say? ────────────────
+  prepare:
+    name: Prepare
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      release: ${{ steps.info.outputs.release }}
+      tag: ${{ steps.info.outputs.tag }}
+      prerelease: ${{ steps.info.outputs.prerelease }}
+      docker-tags: ${{ steps.info.outputs.docker-tags }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      count: ${{ steps.matrix.outputs.count }}
+      readme: ${{ steps.matrix.outputs.readme }}
+      readme-count: ${{ steps.matrix.outputs.readme-count }}
+      registry: ${{ steps.matrix.outputs.registry }}
+      dockerhub: ${{ steps.matrix.outputs.dockerhub }}
+      plan: ${{ steps.plan.outputs.plan }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Compares the version with the tags and reads the merged pull requests.
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Skyfay/Workflows
+          ref: ${{ inputs.tool-ref }}
+          path: .skyfay-workflows
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      # The release bot's token reads the credits of draft security advisories.
+      - id: app
+        if: inputs.bot-client-id != '' || inputs.bot-app-id != ''
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          # Either one as client-id: the action's deprecated app-id input warns even when empty.
+          client-id: ${{ inputs.bot-client-id || inputs.bot-app-id }}
+          private-key: ${{ secrets.bot-private-key }}
+      - id: info
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ADVISORY_TOKEN: ${{ secrets.advisory-token || steps.app.outputs.token }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          # Outside the workspace: it is no file of the repository (and upload-artifact skips hidden folders).
+          args=(release-info --out "$RUNNER_TEMP/release")
+          if [ "$DRY_RUN" = "true" ]; then args+=(--dry-run); fi
+          if [ -n "$TAG" ]; then
+            if [ "$DRY_RUN" != "true" ]; then echo "::error::The input tag only works with dry-run."; exit 1; fi
+            args+=(--tag "$TAG")
+          fi
+          node .skyfay-workflows/release-tool/src/cli.ts "${args[@]}"
+      - id: matrix
+        if: steps.info.outputs.release == 'true'
+        run: node .skyfay-workflows/release-tool/src/images-cli.ts matrix
+        env:
+          IMAGES: ${{ inputs.images }}
+          PLATFORMS: ${{ inputs.platforms }}
+          PRERELEASE: ${{ steps.info.outputs.prerelease }}
+          DOCKERHUB_NAMESPACE: ${{ inputs.dockerhub-username != '' && (inputs.dockerhub-namespace || github.repository_owner) || '' }}
+      - if: steps.info.outputs.release == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          retention-days: 7
+          overwrite: true
+      # Everything release-publish.yml needs to know, so both halves always work on the same release.
+      - id: plan
+        env:
+          PLAN: >-
+            {"release": "${{ steps.info.outputs.release }}", "dry-run": "${{ inputs.dry-run }}",
+            "tag": "${{ steps.info.outputs.tag }}", "prerelease": "${{ steps.info.outputs.prerelease }}",
+            "docker-tags": "${{ steps.info.outputs.docker-tags }}", "images": ${{ toJSON(inputs.images) }},
+            "platforms": ${{ toJSON(inputs.platforms) }}, "count": "${{ steps.matrix.outputs.count }}",
+            "readme": ${{ toJSON(steps.matrix.outputs.readme) }}, "readme-count": "${{ steps.matrix.outputs.readme-count }}",
+            "registry": "${{ steps.matrix.outputs.registry }}", "dockerhub": "${{ steps.matrix.outputs.dockerhub }}"}
+        run: echo "plan=$(jq -ce . <<< "$PLAN")" >> "$GITHUB_OUTPUT"
+
+  # ── Build and test every image per platform ─────────────────
+  build:
+    name: Build (${{ matrix.label }})
+    needs: prepare
+    if: needs.prepare.outputs.release == 'true' && needs.prepare.outputs.count != '0'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      IMAGE_REF: ${{ needs.prepare.outputs.registry }}/${{ matrix.repository }}:${{ needs.prepare.outputs.tag }}-${{ matrix.stage }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The tool lives outside the workspace, so it never ends up in the build context.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Skyfay/Workflows
+          ref: ${{ inputs.tool-ref }}
+          path: .skyfay-workflows
+          persist-credentials: false
+      - run: mv .skyfay-workflows "$RUNNER_TEMP/skyfay-workflows"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build (${{ matrix.label }})
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.image.context || '.' }}
+          file: ${{ matrix.image.dockerfile || '' }}
+          platforms: ${{ matrix.platform }}
+          # Always pull the base image, so every release ships its latest patch release.
+          pull: true
+          push: false
+          load: true
+          tags: ${{ env.IMAGE_REF }}
+          labels: |
+            org.opencontainers.image.title=${{ matrix.image.name }}
+            org.opencontainers.image.description=${{ matrix.image.description }}
+            org.opencontainers.image.licenses=${{ matrix.image.license }}
+            org.opencontainers.image.vendor=${{ github.repository_owner }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ env.TAG }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          build-args: |
+            VERSION=${{ env.TAG }}
+            ${{ matrix.image.build-args }}
+          cache-from: type=gha,scope=build-${{ matrix.image.name }}-${{ matrix.suffix }}
+          cache-to: type=gha,scope=build-${{ matrix.image.name }}-${{ matrix.suffix }},mode=max
+      - name: Smoke test
+        run: node "$RUNNER_TEMP/skyfay-workflows/release-tool/src/images-cli.ts" smoke
+        env:
+          IMAGE_JSON: ${{ toJSON(matrix.image) }}
+      # The tested image itself, so release-publish.yml pushes exactly this one.
+      - name: Pack the image
+        run: docker save "$IMAGE_REF" | zstd -T0 -q -o "$RUNNER_TEMP/image.tar.zst"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.image.name }}-${{ matrix.suffix }}
+          path: ${{ runner.temp }}/image.tar.zst
+          compression-level: 0
+          retention-days: 7
+          overwrite: true

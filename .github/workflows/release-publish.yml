@@ -1,0 +1,259 @@
+# Reusable: the second half of release.yml. It publishes what release-build.yml built and the caller
+# added in the same run: pushes the tested images to GHCR and combines them into the release tags on
+# GHCR and Docker Hub, pushes the README to Docker Hub, publishes the GitHub release with the files of
+# `assets-artifact` and comments on the issues of the release.
+#
+# The caller decides when: its job needs every build of the release and must not run when one of them
+# failed, was cancelled or timed out. If a step fails here, fix the cause and re-run the failed jobs,
+# nothing is built again. With the `plan` of a dry run it does nothing. See README.md. The jobs are
+# the ones of release.yml: a change there belongs here too.
+name: Release publish
+
+on:
+  workflow_call:
+    inputs:
+      plan:
+        description: The output `plan` of release-build.yml in the same run.
+        type: string
+        required: true
+      dockerhub-username:
+        description: The Docker Hub user that pushes, empty publishes on GHCR only.
+        type: string
+        default: ""
+      dockerhub-readme:
+        description: The README pushed to Docker Hub with every release (not prereleases), empty for none.
+        type: string
+        default: README.md
+      assets-artifact:
+        description: The name of an artifact of this workflow run whose files are attached to the release.
+        type: string
+        default: ""
+      environment:
+        description: A GitHub environment the release waits for (approval) before anything is pushed.
+        type: string
+        default: ""
+      tool-ref:
+        description: The ref of Skyfay/Workflows whose tool runs, keep it equal to the ref in `uses:`.
+        type: string
+        default: v1
+      bot-client-id:
+        description: The client ID of the release bot's GitHub App. With it, the bot comments on the issues of the release and reminds the owner of unpublished advisories. Empty (and no bot-app-id) for no comments.
+        type: string
+        default: ""
+      bot-app-id:
+        description: The app id of the release bot's GitHub App. Deprecated, for repositories without bot-client-id yet.
+        type: string
+        default: ""
+    secrets:
+      dockerhub-token:
+        description: A Docker Hub access token of dockerhub-username.
+        required: false
+      bot-private-key:
+        description: The private key of the release bot's GitHub App (with bot-client-id).
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-publish-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  # ── Wait for the environment (optional) ─────────────────────
+  approve:
+    name: Approve
+    if: ${{ fromJSON(inputs.plan).release == 'true' && fromJSON(inputs.plan).dry-run != 'true' && inputs.environment != '' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    steps:
+      - run: echo "Releasing ${{ fromJSON(inputs.plan).tag }}."
+
+  # ── Release tags on GHCR and Docker Hub ─────────────────────
+  manifest:
+    name: Create Manifests
+    needs: approve
+    # Names the results it accepts: a job that ran out of time is neither failure() nor cancelled().
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.approve.result) && fromJSON(inputs.plan).release == 'true' && fromJSON(inputs.plan).dry-run != 'true' && fromJSON(inputs.plan).count != '0' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Skyfay/Workflows
+          ref: ${{ inputs.tool-ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Login to Docker Hub
+        if: inputs.dockerhub-username != ''
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ inputs.dockerhub-username }}
+          password: ${{ secrets.dockerhub-token }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/images
+      # One after the other, so many images do not fill the disk of the runner.
+      - name: Push the platform images
+        run: |
+          for file in "$RUNNER_TEMP"/images/*/image.tar.zst; do
+            ref=$(zstd -dc "$file" | docker load | sed -n 's/^Loaded image: //p')
+            if [ -z "$ref" ]; then echo "::error::$file holds no named image."; exit 1; fi
+            docker push "$ref"
+            docker image rm "$ref" > /dev/null
+            rm "$file"
+          done
+      - name: Create the release tags
+        run: node release-tool/src/images-cli.ts manifests
+        env:
+          IMAGES: ${{ fromJSON(inputs.plan).images }}
+          PLATFORMS: ${{ fromJSON(inputs.plan).platforms }}
+          REGISTRY: ${{ fromJSON(inputs.plan).registry }}
+          TAG: ${{ fromJSON(inputs.plan).tag }}
+          DOCKER_TAGS: ${{ fromJSON(inputs.plan).docker-tags }}
+          DOCKERHUB_NAMESPACE: ${{ fromJSON(inputs.plan).dockerhub }}
+          PRERELEASE: ${{ fromJSON(inputs.plan).prerelease }}
+
+  # ── README on Docker Hub ────────────────────────────────────
+  readme:
+    name: Docker Hub README (${{ matrix.image.name }})
+    needs: manifest
+    if: ${{ !cancelled() && needs.manifest.result == 'success' && fromJSON(inputs.plan).release == 'true' && fromJSON(inputs.plan).dry-run != 'true' && fromJSON(inputs.plan).prerelease != 'true' && inputs.dockerhub-username != '' && fromJSON(inputs.plan).readme-count != '0' && fromJSON(inputs.plan).readme-count != '' }}
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        # Not the images with fixed tags: they share the page of another image's repository.
+        image: ${{ fromJSON(fromJSON(inputs.plan).readme) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: file
+        env:
+          FILE: ${{ matrix.image.readme || inputs.dockerhub-readme }}
+        run: echo "path=$FILE" >> "$GITHUB_OUTPUT"
+      # Docker Hub shows the README without the repository, so relative paths would break there.
+      # The action completes relative Markdown links and images (enable-url-completion), but not
+      # HTML attributes: this step points the src and href of HTML to the release tag.
+      - name: Make the README's HTML paths absolute
+        if: steps.file.outputs.path != ''
+        env:
+          REF: ${{ fromJSON(inputs.plan).tag }}
+          FILE: ${{ steps.file.outputs.path }}
+        run: |
+          sed -E -i \
+            -e "s|src=\"([^\":]+)\"|src=\"https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${REF}/\1\"|g" \
+            -e "s|href=\"([^\":#]+)\"|href=\"https://github.com/${GITHUB_REPOSITORY}/blob/${REF}/\1\"|g" \
+            "$FILE"
+      - name: Push README to Docker Hub
+        if: steps.file.outputs.path != ''
+        uses: peter-evans/dockerhub-description@1b9a80c056b620d92cedb9d9b5a223409c68ddfa # v5.0.0
+        with:
+          username: ${{ inputs.dockerhub-username }}
+          password: ${{ secrets.dockerhub-token }}
+          repository: ${{ fromJSON(inputs.plan).dockerhub }}/${{ matrix.image.repository || matrix.image.name }}
+          readme-filepath: ${{ steps.file.outputs.path }}
+          enable-url-completion: true
+
+  # ── Publish the release ─────────────────────────────────────
+  # Last, once the images exist: publishing creates the tag on the commit that was built and tells
+  # everyone watching the repository (and its webhooks) about the release.
+  publish:
+    name: Publish Release
+    needs: [approve, manifest]
+    if: ${{ !cancelled() && contains(fromJSON('["success", "skipped"]'), needs.approve.result) && (needs.manifest.result == 'success' || fromJSON(inputs.plan).count == '0') && fromJSON(inputs.plan).release == 'true' && fromJSON(inputs.plan).dry-run != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: .release
+      - if: inputs.assets-artifact != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.assets-artifact }}
+          path: .assets
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ fromJSON(inputs.plan).tag }}
+          PRERELEASE: ${{ fromJSON(inputs.plan).prerelease }}
+        run: |
+          # Drafts of this version (an older release flow) would show up beside it.
+          for id in $(gh api "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.draft and .tag_name == \"$TAG\") | .id"); do
+            gh api -X DELETE "repos/$GH_REPO/releases/$id"
+          done
+          # An annotated tag `vX.Y.Z` on the built commit, then the release on it. A tag
+          # left by an earlier attempt of this run is reused when it points at the same commit.
+          # Whether the tag exists comes from the exit code: on a 404, gh api still prints the
+          # error body to stdout, so its output is never empty (the self-test checks this form).
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            commit=$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)
+            if [ "$commit" != "$GITHUB_SHA" ]; then echo "::error::The tag $TAG exists already on $commit, not on $GITHUB_SHA."; exit 1; fi
+          else
+            object=$(gh api -X POST "repos/$GH_REPO/git/tags" -f tag="$TAG" -f message="$(cat .release/tag-message.txt)" -f object="$GITHUB_SHA" -f type=commit --jq .sha)
+            gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$object" > /dev/null
+          fi
+          flags=(--verify-tag --title "$(head -n 1 .release/title.txt)" --notes-file .release/notes.md)
+          if [ "$PRERELEASE" = "true" ]; then flags+=(--prerelease --latest=false); else flags+=(--latest); fi
+          shopt -s nullglob
+          assets=(.assets/*)
+          gh release create "$TAG" "${flags[@]}" "${assets[@]}"
+
+  # ── Comments ────────────────────────────────────────────────
+  # "Released in vX.Y.Z" on the issues of the release (`Issue:` lines), not on its pull requests. Runs after
+  # publishing, so a failure here never holds a release back, a re-run skips existing comments.
+  comment:
+    name: Comment on issues
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'success' && fromJSON(inputs.plan).release == 'true' && fromJSON(inputs.plan).dry-run != 'true' && (inputs.bot-client-id != '' || inputs.bot-app-id != '') }}
+    runs-on: ubuntu-latest
+    steps:
+      - id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          # Either one as client-id: the action's deprecated app-id input warns even when empty.
+          client-id: ${{ inputs.bot-client-id || inputs.bot-app-id }}
+          private-key: ${{ secrets.bot-private-key }}
+      # Fetches the tag the publish job created, private repositories need the credentials.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Skyfay/Workflows
+          ref: ${{ inputs.tool-ref }}
+          path: .skyfay-workflows
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: node .skyfay-workflows/release-tool/src/cli.ts comment-release --tag "$TAG"
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ fromJSON(inputs.plan).tag }}
+      # The owner publishes the security advisories by hand. When one of the release is still a
+      # draft, the bot mentions the owner once on the merged release pull request, with id and link only.
+      - name: Remind to publish the advisories
+        if: ${{ !cancelled() }}
+        run: node .skyfay-workflows/release-tool/src/cli.ts remind-advisories --tag "$TAG"
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          TAG: ${{ fromJSON(inputs.plan).tag }}
